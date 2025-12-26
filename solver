@@ -1,0 +1,860 @@
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+
+local config = {
+    Enabled = true,
+    GuiEnabled = true,
+    GuessHelper = true,
+    Debug = false,
+    TotalMines = 20,
+    DistanceWeight = 0.1,
+    EdgePenalty = 0.05
+}
+
+local state = {
+    cells = {
+        grid = {},
+        numbered = {},
+        toFlag = {},
+        toClear = {}
+    },
+    grid = { w = 0, h = 0 },
+    lastPartCount = -1,
+    lastNumberedCount = 0,
+    statusGui = nil,
+    statusLabel = nil,
+    lastGuiUpdate = 0,
+    bestGuessCell = nil,
+    bestGuessScore = nil
+}
+
+local highlightFolder = workspace:FindFirstChild("MinesweeperHighlights")
+if not highlightFolder then
+    highlightFolder = Instance.new("Folder")
+    highlightFolder.Name = "MinesweeperHighlights"
+    highlightFolder.Parent = workspace
+end
+
+local COLOR_SAFE = Color3.fromRGB(0, 255, 0)
+local COLOR_MINE = Color3.fromRGB(170, 0, 0)
+local COLOR_GUESS = Color3.fromRGB(0, 170, 255)
+
+local abs, floor, huge = math.abs, math.floor, math.huge
+local tsort = table.sort
+
+local function isNumber(str)
+    return tonumber(str) ~= nil
+end
+
+local function createBorders(cell)
+    local thickness = 0.08
+    local inset = 0.05
+
+    local function newPart()
+        local p = Instance.new("Part")
+        p.Anchored = true
+        p.CanCollide = false
+        p.CanQuery = false
+        p.CanTouch = false
+        p.CastShadow = false
+        p.Transparency = 1
+        p.Material = Enum.Material.Neon
+        p.Size = Vector3.new(1,1,1)
+        return p
+    end
+
+    local borders = {
+        top = newPart(),
+        bottom = newPart(),
+        left = newPart(),
+        right = newPart()
+    }
+
+    cell.borders = borders
+    cell._borderThickness = thickness
+    cell._borderInset = inset
+
+    for _, border in pairs(borders) do
+        border.Parent = highlightFolder
+    end
+
+    return borders
+end
+
+local function updateBorderPositions(cell)
+    if not cell.part or not cell.borders then return end
+
+    local sz = cell.part.Size
+    local th = cell._borderThickness or 0.08
+    local ins = cell._borderInset or 0.05
+
+    local hx = sz.X / 2 - ins
+    local hz = sz.Z / 2 - ins
+
+    local t, b, l, r = cell.borders.top, cell.borders.bottom, cell.borders.left, cell.borders.right
+
+    t.Size = Vector3.new(sz.X - ins*2, th, th)
+    b.Size = Vector3.new(sz.X - ins*2, th, th)
+    l.Size = Vector3.new(th, th, sz.Z - ins*2)
+    r.Size = Vector3.new(th, th, sz.Z - ins*2)
+
+    local yoff = sz.Y / 2 + 0.01
+
+    t.CFrame = cell.part.CFrame * CFrame.new(0, yoff, -hz)
+    b.CFrame = cell.part.CFrame * CFrame.new(0, yoff, hz)
+    l.CFrame = cell.part.CFrame * CFrame.new(-hx, yoff, 0)
+    r.CFrame = cell.part.CFrame * CFrame.new(hx, yoff, 0)
+end
+
+local function removeAllHighlights(cell)
+    if not cell.borders then return end
+
+    for _, b in pairs(cell.borders) do
+        b.Transparency = 1
+    end
+
+    cell.isHighlightedMine = false
+    cell.isHighlightedSafe = false
+    cell.isHighlightedGuess = false
+end
+
+local function applyHighlight(cell, color)
+    if not cell.borders then
+        createBorders(cell)
+        updateBorderPositions(cell)
+    end
+
+    for _, b in pairs(cell.borders) do
+        b.Color = color
+        b.Transparency = 0
+    end
+end
+
+local function clearAllCellBorders()
+    for x = 0, state.grid.w - 1 do
+        local column = state.cells.grid[x]
+        if column then
+            for z = 0, state.grid.h - 1 do
+                local cell = column[z]
+                if cell and cell.borders then
+                    for _, b in pairs(cell.borders) do
+                        b:Destroy()
+                    end
+                    cell.borders = nil
+                end
+            end
+        end
+    end
+end
+
+local function clusterAndAverage(values, maxDiff)
+    local clusters = {}
+    local n = #values
+    if n == 0 then return clusters end
+
+    local current = values[1]
+    local count = 1
+
+    for i = 2, n do
+        local v = values[i]
+        if abs(v - current) <= maxDiff then
+            count = count + 1
+            current = current + (v - current) / count
+        else
+            table.insert(clusters, current)
+            current = v
+            count = 1
+        end
+    end
+
+    table.insert(clusters, current)
+    return clusters
+end
+
+local function median(values)
+    local n = #values
+    if n == 0 then return nil end
+
+    tsort(values)
+    return values[floor((n + 1) / 2)]
+end
+
+local function estimateSpacing(coords)
+    if #coords < 3 then return 4 end
+
+    local diffs = {}
+    for i = 2, #coords do
+        diffs[#diffs + 1] = abs(coords[i] - coords[i-1])
+    end
+
+    return median(diffs) or 4
+end
+
+local function findClosestIndex(target, sorted)
+    local bestIdx = 1
+    local bestDist = huge
+
+    for i = 1, #sorted do
+        local dist = abs(target - sorted[i])
+        if dist < bestDist then
+            bestDist = dist
+            bestIdx = i
+        end
+    end
+
+    return bestIdx - 1
+end
+
+local function hasFlagChild(parent)
+    for _, child in ipairs(parent:GetChildren()) do
+        if child.Name:sub(1, 4) == "Flag" then
+            return true
+        end
+    end
+    return false
+end
+
+local function isEligibleForClick(cell)
+    return not (cell.state == "number" or cell.state == "flagged")
+        and cell.covered ~= false
+end
+
+local function rebuildGridFromParts(folder)
+    clearAllCellBorders()
+    state.cells.grid = {}
+    state.grid.w = 0
+    state.grid.h = 0
+
+    local parts = folder:GetChildren()
+    if #parts == 0 then return end
+
+    local allPositions = {}
+    local sumY = 0
+
+    for _, part in ipairs(parts) do
+        local pos = part.Position
+        table.insert(allPositions, {part = part, pos = pos})
+        sumY += pos.Y
+    end
+
+    local xs, zs = {}, {}
+    for _, data in ipairs(allPositions) do
+        xs[#xs + 1] = data.pos.X
+        zs[#zs + 1] = data.pos.Z
+    end
+
+    tsort(xs)
+    tsort(zs)
+
+    local cellWidth = estimateSpacing(xs) * 0.6
+    local cellHeight = estimateSpacing(zs) * 0.6
+
+    local uniqueX = clusterAndAverage(xs, cellWidth)
+    local uniqueZ = clusterAndAverage(zs, cellHeight)
+
+    state.grid.w = #uniqueX
+    state.grid.h = #uniqueZ
+
+    if state.grid.w == 0 or state.grid.h == 0 then return end
+
+    local avgY = sumY / #parts
+
+    for x = 0, state.grid.w - 1 do
+        state.cells.grid[x] = {}
+        for z = 0, state.grid.h - 1 do
+            state.cells.grid[x][z] = {
+                ix = x,
+                iz = z,
+                pos = Vector3.new(uniqueX[x+1], avgY, uniqueZ[z+1]),
+                part = nil,
+                state = "unknown",
+                number = nil,
+                covered = true,
+                color = nil,
+                neigh = nil,
+                borders = nil,
+                isHighlightedMine = false,
+                isHighlightedSafe = false,
+                isHighlightedGuess = false,
+                lastHighlightChange = 0
+            }
+        end
+    end
+
+    for _, data in ipairs(allPositions) do
+        local pos = data.pos
+        local part = data.part
+
+        local xIdx = findClosestIndex(pos.X, uniqueX)
+        local zIdx = findClosestIndex(pos.Z, uniqueZ)
+
+        local cell = state.cells.grid[xIdx][zIdx]
+
+        if not cell.part then
+            cell.part = part
+            cell.pos = pos
+        else
+            local currDist = (cell.part.Position - Vector3.new(uniqueX[xIdx+1], cell.part.Position.Y, uniqueZ[zIdx+1])).Magnitude
+            local newDist = (pos - Vector3.new(uniqueX[xIdx+1], pos.Y, uniqueZ[zIdx+1])).Magnitude
+            if newDist < currDist then
+                cell.part = part
+                cell.pos = pos
+            end
+        end
+    end
+
+    for z = 0, state.grid.h - 1 do
+        for x = 0, state.grid.w - 1 do
+            local cell = state.cells.grid[x][z]
+            local neighbors = {}
+
+            for dz = -1, 1 do
+                for dx = -1, 1 do
+                    if dx == 0 and dz == 0 then continue end
+                    local nx, nz = x + dx, z + dz
+                    if nx >= 0 and nx < state.grid.w and nz >= 0 and nz < state.grid.h then
+                        neighbors[#neighbors + 1] = state.cells.grid[nx][nz]
+                    end
+                end
+            end
+
+            cell.neigh = neighbors
+        end
+    end
+end
+
+local function updateCellStates(folder)
+    state.cells.numbered = {}
+
+    if state.grid.w == 0 then return end
+
+    for x = 0, state.grid.w - 1 do
+        local column = state.cells.grid[x]
+        if column then
+            for z = 0, state.grid.h - 1 do
+                local cell = column[z]
+                if cell and cell.part then
+                    cell.state = "unknown"
+                    cell.number = nil
+                    cell.covered = true
+                    cell.color = nil
+
+                    local partColor = cell.part.Color
+                    if partColor then
+                        local r = (partColor.R <= 1) and floor(partColor.R * 255 + 0.5) or partColor.R
+                        local g = (partColor.G <= 1) and floor(partColor.G * 255 + 0.5) or partColor.G
+                        local b = (partColor.B <= 1) and floor(partColor.B * 255 + 0.5) or partColor.B
+                        cell.color = {R = r, G = g, B = b}
+                    end
+
+                    local numberGui = cell.part:FindFirstChild("NumberGui")
+                    if numberGui then
+                        local label = numberGui:FindFirstChild("TextLabel")
+                        if label and isNumber(label.Text) then
+                            cell.number = tonumber(label.Text)
+                            cell.covered = false
+                        end
+                    end
+
+                    local color = cell.color
+                    local hasGui = cell.part:FindFirstChild("NumberGui") ~= nil
+                    local isRevealed = hasGui
+
+                    if color and not hasGui then
+                        local r = math.floor(color.R * 255 + 0.5)
+                        local g = math.floor(color.G * 255 + 0.5)
+                        local b = math.floor(color.B * 255 + 0.5)
+                        if r >= 180 and g >= 180 and b >= 180 
+                        and math.abs(r - g) <= 50 
+                        and math.abs(g - b) <= 50 
+                        and math.abs(r - b) <= 50 then
+                            isRevealed = true
+                        end
+                    end
+
+                    if isRevealed then
+                        cell.covered = false
+                    end
+
+                    if hasFlagChild(cell.part) then
+                        cell.state = "flagged"
+                    end
+
+                    if cell.number and not cell.covered then
+                        cell.state = "number"
+                        table.insert(state.cells.numbered, cell)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function getUnknownNeighborsExcluding(cell, flaggedSet, safeSet)
+    local result = {}
+    for _, n in ipairs(cell.neigh) do
+        if not flaggedSet[n] and not safeSet[n] and isEligibleForClick(n) then
+            table.insert(result, n)
+        end
+    end
+    return result
+end
+
+local function countRemainingMines(cell, flaggedSet)
+    local remaining = cell.number or 0
+    for _, n in ipairs(cell.neigh) do
+        if flaggedSet[n] or n.state == "flagged" then
+            remaining = remaining - 1
+        end
+    end
+    return remaining
+end
+
+local function applySimpleDeductionRule(cellA, cellB, unknownsA, unknownsB, flaggedSet, safeSet)
+    local intersection = {}
+    local onlyA = {}
+    local onlyB = {}
+
+    local setA = {}
+    for _, u in ipairs(unknownsA) do setA[u] = true end
+
+    for _, u in ipairs(unknownsB) do
+        if setA[u] then
+            table.insert(intersection, u)
+            setA[u] = nil
+        else
+            table.insert(onlyB, u)
+        end
+    end
+
+    for u in pairs(setA) do
+        table.insert(onlyA, u)
+    end
+
+    local minesA = countRemainingMines(cellA, flaggedSet)
+    local minesB = countRemainingMines(cellB, flaggedSet)
+
+    if #onlyA == 0 and #onlyB > 0 then
+        local diff = minesB - minesA
+        if diff == 0 then
+            for _, u in ipairs(onlyB) do safeSet[u] = true end
+        elseif diff == #onlyB then
+            for _, u in ipairs(onlyB) do flaggedSet[u] = true end
+        end
+    end
+
+    if #onlyB == 0 and #onlyA > 0 then
+        local diff = minesA - minesB
+        if diff == 0 then
+            for _, u in ipairs(onlyA) do safeSet[u] = true end
+        elseif diff == #onlyA then
+            for _, u in ipairs(onlyA) do flaggedSet[u] = true end
+        end
+    end
+end
+
+local function checkAdjacentNumberedCells(flaggedSet, safeSet)
+    local numbered = state.cells.numbered
+    local grid = state.cells.grid
+
+    for _, cell in ipairs(numbered) do
+        for dz = -1, 1 do
+            for dx = -1, 1 do
+                if dx == 0 and dz == 0 then continue end
+
+                local nx = cell.ix + dx
+                local nz = cell.iz + dz
+
+                if nx >= 0 and nx < state.grid.w and nz >= 0 and nz < state.grid.h then
+                    local adj = grid[nx][nz]
+                    if adj and adj.state == "number" then
+                        local unknownsThis = getUnknownNeighborsExcluding(cell, flaggedSet, safeSet)
+                        local unknownsAdj = getUnknownNeighborsExcluding(adj, flaggedSet, safeSet)
+
+                        if #unknownsThis > 0 and #unknownsAdj > 0 then
+                            applySimpleDeductionRule(cell, adj, unknownsThis, unknownsAdj, flaggedSet, safeSet)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function updateLogic()
+    if state.grid.w == 0 then
+        state.cells.toFlag = {}
+        state.cells.toClear = {}
+        return
+    end
+
+    local numbered = state.cells.numbered
+    if #numbered == 0 then return end
+
+    local knownFlags = {}
+    for x = 0, state.grid.w - 1 do
+        local col = state.cells.grid[x]
+        if col then
+            for z = 0, state.grid.h - 1 do
+                local cell = col[z]
+                if cell and cell.state == "flagged" then
+                    knownFlags[cell] = true
+                end
+            end
+        end
+    end
+
+    local changed = true
+    local iterations = 0
+
+    while changed and iterations < 64 do
+        changed = false
+        iterations = iterations + 1
+
+        for _, cell in ipairs(numbered) do
+            local unknowns = {}
+            local flagCount = 0
+
+            for _, n in ipairs(cell.neigh) do
+                if knownFlags[n] or n.state == "flagged" then
+                    flagCount = flagCount + 1
+                elseif not state.cells.toClear[n] and isEligibleForClick(n) then
+                    table.insert(unknowns, n)
+                end
+            end
+
+            local remaining = (cell.number or 0) - flagCount
+
+            if remaining > 0 and remaining == #unknowns then
+                for _, u in ipairs(unknowns) do
+                    if not knownFlags[u] then
+                        knownFlags[u] = true
+                        changed = true
+                        if config.Debug then print("Flagged:", u.ix, u.iz) end
+                    end
+                end
+            elseif remaining == 0 and #unknowns > 0 then
+                for _, u in ipairs(unknowns) do
+                    if not state.cells.toClear[u] then
+                        state.cells.toClear[u] = true
+                        changed = true
+                        if config.Debug then print("Safe:", u.ix, u.iz) end
+                    end
+                end
+            end
+        end
+
+        checkAdjacentNumberedCells(knownFlags, state.cells.toClear)
+    end
+
+    state.cells.toFlag = knownFlags
+end
+
+local function updateGuess()
+    state.bestGuessCell = nil
+    state.bestGuessScore = nil
+
+    if not config.GuessHelper then return end
+    if state.grid.w == 0 or state.grid.h == 0 then return end
+
+    local knownFlagsCount = 0
+    local unknownCount = 0
+    for x = 0, state.grid.w - 1 do
+        local col = state.cells.grid[x]
+        if col then
+            for z = 0, state.grid.h - 1 do
+                local cell = col[z]
+                if cell.state == "flagged" or state.cells.toFlag[cell] then
+                    knownFlagsCount = knownFlagsCount + 1
+                elseif isEligibleForClick(cell) and not state.cells.toClear[cell] then
+                    unknownCount = unknownCount + 1
+                end
+            end
+        end
+    end
+    local remainingMines = config.TotalMines - knownFlagsCount
+    local globalDensity = unknownCount > 0 and (remainingMines / unknownCount) or 0
+
+    local player = Players.LocalPlayer
+    local playerPos = player and player.Character and player.Character:FindFirstChild("HumanoidRootPart") and player.Character.HumanoidRootPart.Position
+    local maxDistance = playerPos and math.sqrt((state.grid.w * 5)^2 + (state.grid.h * 5)^2) or 1
+
+    local bestCell = nil
+    local bestScore = nil
+
+    for x = 0, state.grid.w - 1 do
+        local col = state.cells.grid[x]
+        if col then
+            for z = 0, state.grid.h - 1 do
+                local cell = col[z]
+                if cell and cell.part and isEligibleForClick(cell) and not hasFlagChild(cell.part) and not state.cells.toFlag[cell] and not state.cells.toClear[cell] then
+                    local validCount = 0
+                    local probSum = 0
+
+                    for _, n in ipairs(cell.neigh) do
+                        if n.state == "number" and n.number and n.number > 0 then
+                            local flaggedCount = 0
+                            local unknownCountLocal = 0
+
+                            for _, nn in ipairs(n.neigh) do
+                                if (nn.part and hasFlagChild(nn.part)) or state.cells.toFlag[nn] then
+                                    flaggedCount = flaggedCount + 1
+                                elseif isEligibleForClick(nn) and not state.cells.toFlag[nn] and not state.cells.toClear[nn] then
+                                    unknownCountLocal = unknownCountLocal + 1
+                                end
+                            end
+
+                            local remaining = n.number - flaggedCount
+                            if remaining <= 0 then
+                                validCount = validCount + 1
+                            elseif unknownCountLocal > 0 then
+                                probSum = probSum + (remaining / unknownCountLocal)
+                                validCount = validCount + 1
+                            end
+                        end
+                    end
+
+                    local localScore = validCount > 0 and (probSum / validCount) or globalDensity
+                    local score = 0.5 * localScore + 0.5 * globalDensity
+
+                    local isEdge = (x == 0 or x == state.grid.w - 1 or z == 0 or z == state.grid.h - 1)
+                    if isEdge then
+                        score = score + config.EdgePenalty
+                    end
+
+                    if playerPos then
+                        local distance = (cell.pos - playerPos).Magnitude
+                        local normalizedDistance = distance / maxDistance
+                        score = score + normalizedDistance * config.DistanceWeight
+                    end
+
+                    if config.Debug then print("Guess score for", cell.ix, cell.iz, ":", score) end
+
+                    if not bestScore or score < bestScore then
+                        bestScore = score
+                        bestCell = cell
+                    end
+                end
+            end
+        end
+    end
+
+    state.bestGuessCell = bestCell
+    state.bestGuessScore = bestScore
+end
+
+local function updateHighlights()
+    local now = tick()
+    local bestGuess = state.bestGuessCell
+
+    for x = 0, state.grid.w - 1 do
+        local col = state.cells.grid[x]
+        if col then
+            for z = 0, state.grid.h - 1 do
+                local cell = col[z]
+                if cell and cell.part then
+                    if not isEligibleForClick(cell) or cell.state == "flagged" then
+                        if cell.isHighlightedMine or cell.isHighlightedSafe or cell.isHighlightedGuess then
+                            removeAllHighlights(cell)
+                        end
+                    else
+                        local isMine = state.cells.toFlag[cell] ~= nil
+                        local isSafe = state.cells.toClear[cell] ~= nil
+                        local isGuess = bestGuess and cell == bestGuess and config.GuessHelper
+
+                        local changed = (isMine ~= cell.isHighlightedMine) or (isSafe ~= cell.isHighlightedSafe) or (isGuess ~= cell.isHighlightedGuess)
+
+                        if changed then
+                            cell.lastHighlightChange = now
+                            cell.isHighlightedMine = isMine
+                            cell.isHighlightedSafe = isSafe
+                            cell.isHighlightedGuess = isGuess
+                            if config.Debug then print("Highlight changed at", cell.ix, cell.iz) end
+                        end
+
+                        if isMine or isSafe or isGuess then
+                            local color
+                            if isSafe then color = COLOR_SAFE
+                            elseif isMine then color = COLOR_MINE
+                            else color = COLOR_GUESS end
+
+                            local timeSince = now - (cell.lastHighlightChange or 0)
+                            local finalColor = color
+
+                            if timeSince < 0.15 then
+                                local boost = 1.2
+                                finalColor = Color3.new(
+                                    math.clamp(color.R * boost, 0, 1),
+                                    math.clamp(color.G * boost, 0, 1),
+                                    math.clamp(color.B * boost, 0, 1)
+                                )
+                            end
+
+                            applyHighlight(cell, finalColor)
+                        else
+                            removeAllHighlights(cell)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function createGUI()
+    if not config.GuiEnabled then return end
+    if state.statusGui and state.statusLabel then return end
+
+    local player = Players.LocalPlayer
+    if not player then return end
+
+    local playerGui = player:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then return end
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "MinesweeperSolverGui"
+    screenGui.ResetOnSpawn = false
+    screenGui.IgnoreGuiInset = true
+    screenGui.Parent = playerGui
+
+    local label = Instance.new("TextLabel")
+    label.Name = "StatusLabel"
+    label.BackgroundTransparency = 1
+    label.Position = UDim2.new(1, -540, 1, -130)
+    label.Size = UDim2.new(0, 520, 0, 120)
+    label.TextColor3 = Color3.new(1,1,1)
+    label.RichText = true
+    label.Text = ""
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.TextYAlignment = Enum.TextYAlignment.Top
+    label.Font = Enum.Font.Code
+    label.TextSize = 14
+    label.Parent = screenGui
+
+    state.statusGui = screenGui
+    state.statusLabel = label
+end
+
+local function updateGUI()
+    if not config.GuiEnabled then return end
+    if not state.statusLabel then return end
+
+    local now = tick()
+    if now - state.lastGuiUpdate < 0.1 then return end
+    state.lastGuiUpdate = now
+
+    local w, h = state.grid.w, state.grid.h
+    local numCount = #state.cells.numbered
+    local flagCount = 0
+    local safeCount = 0
+
+    for _ in pairs(state.cells.toFlag) do flagCount = flagCount + 1 end
+    for _ in pairs(state.cells.toClear) do safeCount = safeCount + 1 end
+
+    local hasLogic = next(state.cells.toClear) ~= nil
+    local hasGuess = state.bestGuessCell and state.bestGuessScore
+
+    local stateText
+    if hasLogic and hasGuess then
+        stateText = "State: <font color='#00FF00'>LOGIC + GUESS</font> (safe moves + best guess available)"
+    elseif hasLogic then
+        stateText = "State: <font color='#00FF00'>LOGIC</font> (safe moves available)"
+    elseif hasGuess then
+        stateText = "State: <font color='#00AFFF'>GUESS</font> (no certain safe tiles)"
+    else
+        stateText = "State: <font color='#FFAA00'>UNKNOWN</font> (no info; pure guess)"
+    end
+
+    local guessText
+    if hasGuess then
+        local risk = math.clamp(state.bestGuessScore * 100, 0, 100)
+        guessText = string.format("Best guess: ix=%d, iz=%d (~%.1f%%%% mine risk)", 
+            state.bestGuessCell.ix, state.bestGuessCell.iz, risk)
+    elseif config.GuessHelper then
+        guessText = "Best guess: none (all resolved or no info)"
+    else
+        guessText = "Best guess: disabled (press F8 to enable)"
+    end
+
+    local text = string.format(
+        "<b>Minesweeper Solver</b>\n" ..
+        "Mode: <font color='#%s'>%s</font> | Guess: <font color='#%s'>%s</font>\n" ..
+        "Board: %dx%d | Numbered: %d\n" ..
+        "Suggestions: %d mines, %d safe\n" ..
+        "%s\n" ..
+        "%s\n" ..
+        "[F6] Toggle Solver | [F8] GuessHelper",
+        config.Enabled and "00FF00" or "FF5555",
+        config.Enabled and "ON" or "OFF",
+        config.GuessHelper and "00AFFF" or "888888",
+        config.GuessHelper and "ON" or "OFF",
+        w, h, numCount,
+        flagCount, safeCount,
+        stateText,
+        guessText
+    )
+
+    state.statusLabel.Text = text
+end
+
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+
+    if input.KeyCode == Enum.KeyCode.F6 then
+        config.Enabled = not config.Enabled
+        print("[MinesweeperSolver] Solver Enabled:", config.Enabled)
+        if not config.Enabled then
+            clearAllCellBorders()
+        end
+    elseif input.KeyCode == Enum.KeyCode.F8 then
+        config.GuessHelper = not config.GuessHelper
+        print("[MinesweeperSolver] GuessHelper Enabled:", config.GuessHelper)
+        if not config.GuessHelper then
+            state.bestGuessCell = nil
+            state.bestGuessScore = nil
+        end
+    end
+end)
+
+RunService.Heartbeat:Connect(function()
+    local flagFolder = workspace:FindFirstChild("Flag")
+    if not flagFolder then return end
+
+    local partsFolder = flagFolder:FindFirstChild("Parts")
+    if not partsFolder then return end
+
+    local partCount = #partsFolder:GetChildren()
+    local stateChanged = partCount ~= state.lastPartCount
+
+    if stateChanged then
+        state.lastPartCount = partCount
+        rebuildGridFromParts(partsFolder)
+    end
+
+    if state.grid.w == 0 or state.grid.h == 0 then return end
+
+    if not config.Enabled then
+        state.cells.toFlag = {}
+        state.cells.toClear = {}
+        state.bestGuessCell = nil
+        state.bestGuessScore = nil
+        updateHighlights()
+        createGUI()
+        updateGUI()
+        return
+    end
+
+    updateCellStates(partsFolder)
+    local currentNumberedCount = #state.cells.numbered
+    if stateChanged or currentNumberedCount ~= state.lastNumberedCount then
+        state.lastNumberedCount = currentNumberedCount
+        updateLogic()
+        updateGuess()
+    end
+    updateHighlights()
+    createGUI()
+    updateGUI()
+end)
+
+print(" Shaggy feat.Grok")
